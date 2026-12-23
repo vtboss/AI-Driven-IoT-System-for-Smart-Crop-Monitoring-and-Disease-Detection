@@ -1,188 +1,224 @@
-#include "esp_camera.h"
+/*
+ * AI-Driven IoT Crop Monitoring
+ * ESP32 DevKit V1 / ESP32 WROOM-32 — SENSOR NODE
+ *
+ * Wiring from the supplied circuit diagram:
+ *   DHT22 DATA          -> GPIO 4
+ *   Capacitive soil AO -> GPIO 34
+ *   LDR module AO       -> GPIO 35 (optional; disabled by default)
+ *   Rain sensor DO      -> GPIO 27
+ *
+ * IMPORTANT API CONTRACT (matches your uploaded backend/app.py + sensor_data.py):
+ *   POST http://<LAPTOP_IP>:5000/api/sensor-data
+ *   JSON keys: temperature, humidity, soil_moisture, rain
+ *   soil_moisture MUST be RAW ADC (0..4095), NOT percentage.
+ *   rain = 0 means rain detected; rain = 1 means no rain.
+ *
+ * Do not upload this sketch to ESP32-CAM.
+ */
+
 #include <WiFi.h>
-#include <WebServer.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include "DHT.h"
 
-// WiFi Credentials
-const char* ssid = "Moto";
-const char* password = "123456789";
+// ---------------- WIFI / FLASK CONFIG ----------------
+const char* WIFI_SSID = "Moto";
+const char* WIFI_PASSWORD = "20042005";
 
-WebServer server(80);
-WiFiServer streamServer(81);
+// Laptop IPv4 from your screenshot. Recheck with `ipconfig` if it changes.
+const char* SERVER_URL = "http://10.42.226.142:5000/api/sensor-data";
 
-// AI Thinker ESP32-CAM Pins
-#define PWDN_GPIO_NUM     32
-#define RESET_GPIO_NUM    -1
-#define XCLK_GPIO_NUM      0
-#define SIOD_GPIO_NUM     26
-#define SIOC_GPIO_NUM     27
+// ---------------- SENSOR PINS ----------------
+#define DHTPIN 4
+#define DHTTYPE DHT22
+#define SOIL_PIN 34
+#define LDR_PIN 35
+#define RAIN_PIN 27
 
-#define Y9_GPIO_NUM       35
-#define Y8_GPIO_NUM       34
-#define Y7_GPIO_NUM       39
-#define Y6_GPIO_NUM       36
-#define Y5_GPIO_NUM       21
-#define Y4_GPIO_NUM       19
-#define Y3_GPIO_NUM       18
-#define Y2_GPIO_NUM        5
-#define VSYNC_GPIO_NUM    25
-#define HREF_GPIO_NUM     23
-#define PCLK_GPIO_NUM     22
+DHT dht(DHTPIN, DHTTYPE);
 
-void startCamera() {
+// Enable only if LDR AO is physically connected to GPIO35.
+// LDR is not currently part of the Flask sensor_data contract.
+const bool LDR_CONNECTED = false;
 
-  camera_config_t config;
+// Rain module logic expected by your backend's documented contract:
+// rain=0 -> rain detected; rain=1 -> no rain.
+// Most LM393-style rain modules drive DO LOW when wet.
+const bool RAIN_ACTIVE_LOW = true;
 
-  config.ledc_channel = LEDC_CHANNEL_0;
-  config.ledc_timer = LEDC_TIMER_0;
+// ---------------- TIMING ----------------
+const unsigned long SEND_INTERVAL_MS = 5000;
+const unsigned long WIFI_RETRY_INTERVAL_MS = 10000;
+unsigned long lastSendTime = 0;
+unsigned long lastWiFiRetry = 0;
 
-  config.pin_d0 = Y2_GPIO_NUM;
-  config.pin_d1 = Y3_GPIO_NUM;
-  config.pin_d2 = Y4_GPIO_NUM;
-  config.pin_d3 = Y5_GPIO_NUM;
-  config.pin_d4 = Y6_GPIO_NUM;
-  config.pin_d5 = Y7_GPIO_NUM;
-  config.pin_d6 = Y8_GPIO_NUM;
-  config.pin_d7 = Y9_GPIO_NUM;
+// ---------------- WIFI ----------------
+bool connectWiFi(unsigned long timeoutMs = 20000) {
+  if (WiFi.status() == WL_CONNECTED) return true;
 
-  config.pin_xclk = XCLK_GPIO_NUM;
-  config.pin_pclk = PCLK_GPIO_NUM;
-  config.pin_vsync = VSYNC_GPIO_NUM;
-  config.pin_href = HREF_GPIO_NUM;
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
-  config.pin_sscb_sda = SIOD_GPIO_NUM;
-  config.pin_sscb_scl = SIOC_GPIO_NUM;
+  Serial.print("Connecting to mobile hotspot");
+  const unsigned long started = millis();
 
-  config.pin_pwdn = PWDN_GPIO_NUM;
-  config.pin_reset = RESET_GPIO_NUM;
-
-  config.xclk_freq_hz = 20000000;
-
-  // Grayscale camera
-  config.pixel_format = PIXFORMAT_GRAYSCALE;
-
-  config.frame_size = FRAMESIZE_QVGA;   // 320x240
-  config.jpeg_quality = 12;
-  config.fb_count = 1;
-  config.grab_mode = CAMERA_GRAB_LATEST;
-
-  esp_err_t err = esp_camera_init(&config);
-
-  if (err != ESP_OK) {
-    Serial.printf("Camera Init Failed: 0x%x\n", err);
-    while (true);
-  }
-
-  Serial.println("Camera Ready");
-}
-
-void handleRoot() {
-
-  String html =
-  "<html><head>"
-  "<meta name='viewport' content='width=device-width, initial-scale=1'>"
-  "<title>ESP32-CAM Stream</title>"
-  "</head><body>"
-  "<h2 align='center'>ESP32-CAM Live Stream</h2>"
-  "<div align='center'>"
-  "<img src='http://" + WiFi.localIP().toString() + ":81/stream'>"
-  "</div>"
-  "</body></html>";
-
-  server.send(200, "text/html", html);
-}
-
-void streamVideo() {
-
-  WiFiClient client = streamServer.available();
-
-  if (!client) return;
-
-  Serial.println("Client Connected");
-
-  client.println("HTTP/1.1 200 OK");
-  client.println("Content-Type: multipart/x-mixed-replace; boundary=frame");
-  client.println();
-
-  while (client.connected()) {
-
-    camera_fb_t *fb = esp_camera_fb_get();
-
-    if (!fb) {
-      Serial.println("Capture Failed");
-      continue;
-    }
-
-    uint8_t *jpg_buf = NULL;
-    size_t jpg_len = 0;
-
-    bool converted = frame2jpg(fb, 40, &jpg_buf, &jpg_len);
-
-    if (converted) {
-
-      client.printf("--frame\r\n");
-      client.printf("Content-Type: image/jpeg\r\n");
-      client.printf("Content-Length: %u\r\n\r\n", jpg_len);
-
-      client.write(jpg_buf, jpg_len);
-      client.printf("\r\n");
-
-      free(jpg_buf);
-    }
-
-    esp_camera_fb_return(fb);
-
-    delay(30);
-  }
-
-  Serial.println("Client Disconnected");
-}
-
-void streamTask(void *pvParameters) {
-
-  while (true) {
-    streamVideo();
-    vTaskDelay(1);
-  }
-}
-
-void setup() {
-
-  Serial.begin(115200);
-  delay(1000);
-
-  startCamera();
-
-  WiFi.begin(ssid, password);
-
-  Serial.print("Connecting to WiFi");
-
-  while (WiFi.status() != WL_CONNECTED) {
+  while (WiFi.status() != WL_CONNECTED &&
+         millis() - started < timeoutMs) {
     delay(500);
     Serial.print(".");
   }
-
   Serial.println();
-  Serial.println("WiFi Connected");
 
-  Serial.print("Open Browser: http://");
-  Serial.println(WiFi.localIP());
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("[OK] Wi-Fi connected");
+    Serial.print("ESP32 IP: ");
+    Serial.println(WiFi.localIP());
+    Serial.print("Flask URL: ");
+    Serial.println(SERVER_URL);
+    return true;
+  }
 
-  server.on("/", handleRoot);
-  server.begin();
-
-  streamServer.begin();
-
-  xTaskCreatePinnedToCore(
-    streamTask,
-    "streamTask",
-    8192,
-    NULL,
-    1,
-    NULL,
-    0
-  );
+  Serial.println("[ERROR] Wi-Fi connection timed out; retry will follow.");
+  return false;
 }
 
+// ---------------- SENSOR READS ----------------
+int readSoilRaw() {
+  // Average 10 ADC samples to reduce noise.
+  uint32_t total = 0;
+  for (int i = 0; i < 10; i++) {
+    total += analogRead(SOIL_PIN);
+    delay(5);
+  }
+  return (int)(total / 10);
+}
+
+int readRainValueForBackend() {
+  const int digitalLevel = digitalRead(RAIN_PIN);
+  const bool rainDetected = RAIN_ACTIVE_LOW
+      ? (digitalLevel == LOW)
+      : (digitalLevel == HIGH);
+
+  // Existing backend/database contract: 0=rain, 1=no rain.
+  return rainDetected ? 0 : 1;
+}
+
+// ---------------- SEND TO EXISTING FLASK API ----------------
+void sendSensorData() {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("[WARN] Wi-Fi disconnected; skipping this POST.");
+    return;
+  }
+
+  const float temperature = dht.readTemperature();
+  const float humidity = dht.readHumidity();
+
+  if (isnan(temperature) || isnan(humidity)) {
+    Serial.println("[ERROR] DHT22 read failed. Check 3.3V, GND, DATA and pull-up.");
+    return;
+  }
+
+  const int soilRaw = readSoilRaw();
+  const int rainValue = readRainValueForBackend();
+
+  Serial.println();
+  Serial.println("========== SENSOR READINGS ==========");
+  Serial.printf("Temperature : %.1f C\n", temperature);
+  Serial.printf("Humidity    : %.1f %%\n", humidity);
+  Serial.printf("Soil ADC raw: %d / 4095\n", soilRaw);
+  Serial.printf("Rain        : %s (backend rain=%d)\n",
+                rainValue == 0 ? "DETECTED" : "NOT DETECTED",
+                rainValue);
+
+  WiFiClient client;
+  HTTPClient http;
+
+  if (!http.begin(client, SERVER_URL)) {
+    Serial.println("[ERROR] HTTP begin failed.");
+    return;
+  }
+
+  http.setTimeout(8000);
+  http.addHeader("Content-Type", "application/json");
+
+  // Match backend/app.py exactly:
+  // temperature (float), humidity (float), soil_moisture (RAW ADC int), rain (0/1).
+  StaticJsonDocument<200> jsonDoc;
+  jsonDoc["temperature"] = temperature;
+  jsonDoc["humidity"] = humidity;
+  jsonDoc["soil_moisture"] = soilRaw;
+  jsonDoc["rain"] = rainValue;
+
+  String payload;
+  serializeJson(jsonDoc, payload);
+
+  Serial.println("POST payload:");
+  Serial.println(payload);
+
+  const int responseCode = http.POST(payload);
+  Serial.printf("Flask HTTP response: %d\n", responseCode);
+
+  // Your uploaded app.py returns HTTP 201 when a reading is stored.
+  if (responseCode == 201 || responseCode == 200) {
+    Serial.println("[OK] Flask accepted and stored the sensor reading.");
+    Serial.println("Server response:");
+    Serial.println(http.getString());
+  } else if (responseCode == 404) {
+    Serial.println("[ERROR] 404: check that URL path is /api/sensor-data.");
+    Serial.println(http.getString());
+  } else if (responseCode < 0) {
+    Serial.println("[ERROR] Could not reach Flask. Check laptop IP, port, firewall and hotspot.");
+    Serial.println(http.errorToString(responseCode));
+  } else {
+    Serial.println("[ERROR] Flask rejected the reading:");
+    Serial.println(http.getString());
+  }
+
+  http.end();
+
+  if (LDR_CONNECTED) {
+    const int ldrRaw = analogRead(LDR_PIN);
+    Serial.printf("LDR ADC raw: %d (not currently sent to backend)\n", ldrRaw);
+  }
+
+  Serial.println("=====================================");
+}
+
+// ---------------- SETUP ----------------
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  Serial.println();
+  Serial.println("======================================");
+  Serial.println(" SMART AGRICULTURE SENSOR NODE");
+  Serial.println(" ESP32 WROOM-32 / DEVKIT V1");
+  Serial.println("======================================");
+
+  pinMode(SOIL_PIN, INPUT);
+  pinMode(LDR_PIN, INPUT);
+  pinMode(RAIN_PIN, INPUT_PULLUP);
+  analogReadResolution(12); // 0..4095
+
+  dht.begin();
+  connectWiFi();
+}
+
+// ---------------- LOOP ----------------
 void loop() {
-  server.handleClient();
+  const unsigned long now = millis();
+
+  if (WiFi.status() != WL_CONNECTED &&
+      now - lastWiFiRetry >= WIFI_RETRY_INTERVAL_MS) {
+    lastWiFiRetry = now;
+    connectWiFi(10000);
+  }
+
+  if (now - lastSendTime >= SEND_INTERVAL_MS) {
+    lastSendTime = now;
+    sendSensorData();
+  }
+
+  delay(10);
 }
